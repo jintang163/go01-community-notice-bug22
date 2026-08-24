@@ -11,18 +11,30 @@ import (
 
 type pausedLoginStore struct {
 	store.Store
-	username string
-	loaded   chan struct{}
-	resume   chan struct{}
-	once     sync.Once
+	userID string
+	loaded chan struct{}
+	resume chan struct{}
+	once   sync.Once
 }
 
-func (s *pausedLoginStore) GetUserByUsername(ctx context.Context, username string) (model.User, error) {
-	u, err := s.Store.GetUserByUsername(ctx, username)
-	if err != nil || username != s.username {
+// GetUserByID 在返回目标用户后暂停一次，精确卡在"凭据重检已通过、建会话尚未执行"
+// 的时间窗——这正是删除与登录并发的真正竞态点。
+//
+// 仅阻塞第一次命中（即登录流程的重检），DeleteUser 内部的 GetUserByID 直接放行，
+// 否则会形成"登录持锁等删除、删除等锁"的循环等待。
+func (s *pausedLoginStore) GetUserByID(ctx context.Context, id string) (model.User, error) {
+	u, err := s.Store.GetUserByID(ctx, id)
+	if err != nil || id != s.userID {
 		return u, err
 	}
-	s.once.Do(func() { close(s.loaded) })
+	paused := false
+	s.once.Do(func() {
+		paused = true
+		close(s.loaded)
+	})
+	if !paused {
+		return u, nil
+	}
 	select {
 	case <-s.resume:
 		return u, nil
@@ -35,10 +47,10 @@ func TestDeletedUserCannotFinishPendingLogin(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
 	gate := &pausedLoginStore{
-		Store:    env.store,
-		username: env.resident.Username,
-		loaded:   make(chan struct{}),
-		resume:   make(chan struct{}),
+		Store:  env.store,
+		userID: env.resident.ID,
+		loaded: make(chan struct{}),
+		resume: make(chan struct{}),
 	}
 	authService := NewAuthService(gate, env.hasher, env.sessions, env.clock)
 
@@ -53,6 +65,7 @@ func TestDeletedUserCannotFinishPendingLogin(t *testing.T) {
 	}()
 
 	<-gate.loaded
+	// 此时登录的 GetUserByID 已返回用户但尚未建会话；删除在此间完成。
 	if err := authService.DeleteUser(ctx, env.resident.ID, env.admin); err != nil {
 		close(gate.resume)
 		t.Fatalf("delete resident while login is pending: %v", err)

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -73,6 +74,50 @@ func TestSessionInvalidateByUser(t *testing.T) {
 	}
 	if _, err := sm.Get(t2); err == nil {
 		t.Error("t2 should be invalid")
+	}
+}
+
+// TestSessionMarkUserDeletedBlocksSubsequentCreate 验证墓碑机制：
+// MarkUserDeleted 后，对同一用户的后续 Create 必须被拒绝。
+func TestSessionMarkUserDeletedBlocksSubsequentCreate(t *testing.T) {
+	sm := NewSessionManager(time.Hour)
+	u := model.User{ID: "u1", Username: "a", Role: model.RoleResident}
+	// 删除前可正常建会话。
+	if _, err := sm.Create(u); err != nil {
+		t.Fatalf("create before delete: %v", err)
+	}
+	// 删除：既有会话失效 + 写墓碑。
+	if n := sm.MarkUserDeleted(u.ID); n != 1 {
+		t.Errorf("expected 1 invalidated, got %d", n)
+	}
+	// 删除后 Create 必须被拒绝。
+	if _, err := sm.Create(u); !errors.Is(err, ErrUserDeleted) {
+		t.Errorf("expected ErrUserDeleted, got %v", err)
+	}
+}
+
+// TestSessionMarkUserDeletedInvalidatesExisting 验证删除会清理已签发会话。
+func TestSessionMarkUserDeletedInvalidatesExisting(t *testing.T) {
+	sm := NewSessionManager(time.Hour)
+	u := model.User{ID: "u1", Username: "a", Role: model.RoleResident}
+	token, _ := sm.Create(u)
+	if n := sm.MarkUserDeleted(u.ID); n != 1 {
+		t.Errorf("expected 1 invalidated, got %d", n)
+	}
+	if _, err := sm.Get(token); err == nil {
+		t.Error("existing session should be invalid after user deletion")
+	}
+}
+
+// TestSessionMarkUserDeletedDoesNotAffectOthers 验证墓碑只影响被删用户。
+func TestSessionMarkUserDeletedDoesNotAffectOthers(t *testing.T) {
+	sm := NewSessionManager(time.Hour)
+	a := model.User{ID: "u1", Username: "a", Role: model.RoleResident}
+	b := model.User{ID: "u2", Username: "b", Role: model.RoleResident}
+	sm.MarkUserDeleted(a.ID)
+	// 其它用户仍可建会话。
+	if _, err := sm.Create(b); err != nil {
+		t.Errorf("create for other user should succeed: %v", err)
 	}
 }
 

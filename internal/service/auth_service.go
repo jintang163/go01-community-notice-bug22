@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -51,6 +52,10 @@ func (a *AuthService) Login(ctx context.Context, username, password string) (str
 	}
 	token, err := a.sessions.Create(current)
 	if err != nil {
+		if errors.Is(err, auth.ErrUserDeleted) {
+			// 用户在登录校验通过后被并发删除：拒绝签发会话。
+			return "", model.User{}, model.ErrInvalidCredentials
+		}
 		return "", model.User{}, err
 	}
 	return token, current, nil
@@ -108,8 +113,8 @@ func (a *AuthService) DeleteUser(ctx context.Context, id string, caller model.Us
 	if err := a.store.DeleteUser(ctx, id); err != nil {
 		return err
 	}
-	// 使其所有会话失效。
-	a.sessions.InvalidateByUser(target.ID)
+	// 写墓碑并使其既有会话失效：墓碑阻断并发登录建会话，失效清理已签发 token。
+	a.sessions.MarkUserDeleted(target.ID)
 	return nil
 }
 
